@@ -64,6 +64,7 @@ OUTPUT STRUCTURE
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import functools
 from pathlib import Path
@@ -77,7 +78,8 @@ import tempfile
 try:
     import pymupdf
 except ImportError:
-    sys.exit("ERROR: PyMuPDF is not installed. Install it with: pip install pymupdf")
+    sys.exit(f"ERROR: PyMuPDF is not installed for {sys.executable}. "
+             f"Install it with: \"{sys.executable}\" -m pip install pymupdf")
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +184,14 @@ def _pymupdf_tessdata_info(
             + ", ".join(f"{code}.traineddata" for code in missing)
         )
     return True, str(folder)
+
+
+def default_ocr_mode() -> str:
+    """'auto' when PyMuPDF finds Tesseract language data, else 'off'."""
+    # Positional args on purpose: lru_cache keys f(a, b) and f(b=...) differently,
+    # and the later calls are positional.
+    tessdata_ok, _ = _pymupdf_tessdata_info(None, DEFAULT_OCR_LANGUAGE)
+    return "auto" if tessdata_ok else "off"
 
 
 # ---------------------------------------------------------------------------
@@ -726,8 +736,12 @@ def extract_pdf(
     ocr_vector_threshold: int = DEFAULT_OCR_VECTOR_THRESHOLD,
     tessdata: str | None = None,
     notice: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> ExtractResult:
-    """Extract an AI-friendly UTF-8 text representation of a PDF."""
+    """Extract an AI-friendly UTF-8 text representation of a PDF.
+
+    progress(pages_done, total_pages) is called before each page and after the last one;
+    an exception raised by it aborts the run without leaving partial output."""
     if not input_path.is_file():
         raise FileNotFoundError(f"PDF not found: {input_path}")
     if input_path.suffix.lower() != ".pdf":
@@ -824,6 +838,8 @@ def extract_pdf(
             out.write("[[ PDF CONTENT START ]]\n")
 
             for page_number, page in enumerate(document, start=1):
+                if progress is not None:
+                    progress(page_number - 1, total_pages)
                 (
                     content, text_chars, table_count,
                     image_count, vector_path_count, ocr_result,
@@ -890,6 +906,8 @@ def extract_pdf(
                 else:
                     out.write(content + "\n")
 
+            if progress is not None:
+                progress(total_pages, total_pages)
             out.write(f"\n{SEPARATOR_NL}")
             out.write("[[ PDF CONTENT END ]]\n")
             out.write(f"[[ DOCUMENT END: {input_path.name} ]]\n")
@@ -945,6 +963,73 @@ def extract_pdf(
 
 
 # ---------------------------------------------------------------------------
+# Extraction with the optional OCR training store (used by the CLI and MCP server)
+# ---------------------------------------------------------------------------
+
+def _open_training_store():
+    """The OCR training store if training has been initialised, else None."""
+    try:
+        import pdfstotext_trn
+    except ImportError:
+        return None
+    try:
+        return pdfstotext_trn.Store.open_if_enabled()
+    except Exception as exc:
+        print(f"WARNING: OCR training data unavailable: {exc}", file=sys.stderr)
+        return None
+
+
+def extract_with_training(
+    input_path: Path,
+    output_path: Path,
+    *,
+    ocr_mode: str,
+    ocr_language: str = DEFAULT_OCR_LANGUAGE,
+    ocr_dpi: int = DEFAULT_OCR_DPI,
+    tessdata: str | None = None,
+    harvest: bool = True,
+    show_notice: bool = True,
+    stock_model: bool = False,
+    **extract_options,
+) -> tuple[ExtractResult, str | None]:
+    """extract_pdf plus the optional OCR training store: use a promoted custom model,
+    add the training notice, and queue OCR'd pages. Returns (result, notice)."""
+    store = _open_training_store()
+    model_language, model_tessdata = ocr_language, tessdata
+    if store is not None and not stock_model and not tessdata:
+        promoted = store.ocr_model_for(ocr_language)
+        if promoted:
+            model_language, model_tessdata = promoted
+    notice = None
+    if store is not None and show_notice and ocr_mode != "off":
+        try:
+            notice = store.training_notice()
+        except Exception as exc:
+            print(f"WARNING: OCR training notice check failed: {exc}", file=sys.stderr)
+
+    try:
+        result = extract_pdf(
+            input_path=input_path,
+            output_path=output_path,
+            ocr_mode=ocr_mode,
+            ocr_language=model_language,
+            ocr_dpi=ocr_dpi,
+            tessdata=model_tessdata,
+            notice=notice,
+            **extract_options,
+        )
+        if store is not None and harvest and result.ocr_pages:
+            try:
+                store.harvest(input_path, result.ocr_pages, ocr_dpi, ocr_language)
+            except Exception as exc:   # training must never break extraction
+                print(f"WARNING: could not queue pages for OCR training: {exc}", file=sys.stderr)
+    finally:
+        if store is not None:
+            store.close()
+    return result, notice
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -962,10 +1047,8 @@ def main() -> None:
     # Check tessdata readiness — more accurate than executable PATH check because
     # PyMuPDF OCR works without tesseract in PATH if the language files exist.
     # Both caches are warm after this; _startup_info reuses them for free.
-    # Positional args on purpose: lru_cache keys f(a, b) and f(b=...) differently,
-    # and the later calls are positional.
-    tessdata_ok, _ = _pymupdf_tessdata_info(None, DEFAULT_OCR_LANGUAGE)
-    ocr_default    = "auto" if tessdata_ok else "off"
+    ocr_default = default_ocr_mode()
+    tessdata_ok = ocr_default == "auto"
 
     parser = argparse.ArgumentParser(
         description=(
@@ -1073,59 +1156,26 @@ def main() -> None:
     input_path  = args.pdf.resolve()
     output_path = args.output.resolve() if args.output else input_path.with_suffix(".txt")
 
-    # Optional OCR training store: promoted custom model, notice, harvest.
-    store = _open_training_store()
-    ocr_language, tessdata = args.ocr_language, args.tessdata
-    if store is not None and not args.stock_model and not args.tessdata:
-        promoted = store.ocr_model_for(args.ocr_language)
-        if promoted:
-            ocr_language, tessdata = promoted
-    notice = None
-    if store is not None and not args.no_notice and args.ocr_mode != "off":
-        try:
-            notice = store.training_notice()
-        except Exception as exc:
-            print(f"WARNING: OCR training notice check failed: {exc}", file=sys.stderr)
-
-    result = extract_pdf(
-        input_path=input_path,
-        output_path=output_path,
+    _, notice = extract_with_training(
+        input_path,
+        output_path,
+        ocr_mode=args.ocr_mode,
+        ocr_language=args.ocr_language,
+        ocr_dpi=args.ocr_dpi,
+        tessdata=args.tessdata,
+        harvest=not args.no_harvest,
+        show_notice=not args.no_notice,
+        stock_model=args.stock_model,
         sort_text=not args.original_order,
         line_numbers=args.line_numbers,
         delimiter=args.delimiter,
         include_ai_guidance=not args.no_ai_guidance,
         detect_vector_graphics=not args.no_vector_detection,
         force=args.force,
-        ocr_mode=args.ocr_mode,
-        ocr_language=ocr_language,
-        ocr_dpi=args.ocr_dpi,
         ocr_vector_threshold=args.ocr_vector_threshold,
-        tessdata=tessdata,
-        notice=notice,
     )
-
-    if store is not None:
-        if not args.no_harvest and result.ocr_pages:
-            try:
-                store.harvest(input_path, result.ocr_pages, args.ocr_dpi, args.ocr_language)
-            except Exception as exc:   # training must never break extraction
-                print(f"WARNING: could not queue pages for OCR training: {exc}", file=sys.stderr)
-        store.close()
     if notice:
         print(notice)
-
-
-def _open_training_store():
-    """The OCR training store if training has been initialised, else None."""
-    try:
-        import pdfstotext_trn
-    except ImportError:
-        return None
-    try:
-        return pdfstotext_trn.Store.open_if_enabled()
-    except Exception as exc:
-        print(f"WARNING: OCR training data unavailable: {exc}", file=sys.stderr)
-        return None
 
 
 if __name__ == "__main__":

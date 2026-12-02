@@ -185,6 +185,59 @@ python pdfstotext.py report.pdf
 
 ---
 
+## MCP server (Claude Desktop and other MCP clients)
+
+AI apps without a shell, such as Claude Desktop, can use pdfstotext through its MCP server
+`pdfstotext_mcp_extract.py` (needs `pip install mcp`).
+
+| Tool | What it does |
+|---|---|
+| `extract(pdf_path, ocr_mode, ocr_language, line_numbers, force, output_path)` | Writes `<name>.txt` next to the PDF and returns a summary: pages, tables, images, OCR, size, and how many pages fit in one read. A current earlier extraction is reused unless `force` is set. |
+| `extract_status(job_id)` | Progress of a long extraction (current page, estimated time left), or its summary once done. |
+| `extract_cancel(job_id)` | Stops a running extraction. No output is written. |
+| `read_pages(path, first, last, max_chars)` | Text of a page range. Stops before `max_chars` (default 40,000) and says where to continue. |
+| `search(path, query, regex, max_results, context_lines)` | Matching lines with their page numbers. |
+| `check_setup()` | Python packages, OCR language data and installed languages, default OCR mode, OCR training. |
+
+Long extractions (OCR on hundreds of pages) run in the background. Each call waits up to 40 seconds and
+then returns `STILL RUNNING` with the progress, so client time limits are not hit. The AI then reports
+the progress and calls `extract_status` until the extraction is done. Clients that show MCP progress
+notifications also get a live page count. Set `PDFSTOTEXT_MCP_WAIT` (seconds, 1-50) for clients with
+shorter time limits. The server never overwrites a `.txt` file that pdfstotext did not write, and
+`read_pages`/`search` only read pdfstotext output.
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "pdfstotext": {
+      "command": "python",
+      "args": ["/path/to/pdfstotext_mcp_extract.py"]
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add pdfstotext -s user -- python /path/to/pdfstotext_mcp_extract.py`
+
+The server runs locally, started by the AI app on your computer. Use a full path to `python` if the app
+does not find it, and check the setup with `python pdfstotext_mcp_extract.py --check`.
+
+**Dependencies.** The `python` you configure needs `mcp` and `pymupdf` (`python -m pip install mcp pymupdf`).
+If a package is missing, the server stops with the exact install command; Claude Desktop shows it in the
+server log. Alternatively, let [uv](https://docs.astral.sh/uv/) provide them: the script declares its
+packages (PEP 723), so `"command": "uv", "args": ["run", "/path/to/pdfstotext_mcp_extract.py"]` installs
+them in an isolated environment on first start. OCR additionally needs Tesseract's language files
+(Tesseract itself is built into PyMuPDF). They are found through Tesseract on PATH, `TESSDATA_PREFIX`, or
+the usual install folders, so OCR also works when the app starts the server without your full PATH. If none
+is found, extraction still works without OCR and the result says so.
+
+The OCR training server below (`pdfstotext_mcp.py`) is separate, so everyday extraction never mixes with
+a training session.
+
+---
+
 ## OCR training (optional)
 
 pdfstotext can improve its OCR over time. Low-confidence OCR lines are collected while you use the tool,
@@ -202,8 +255,9 @@ python pdfstotext_trn.py promote eng_custom_v1
 ```
 
 When enough material has built up, pdfstotext prints a one-line `[[ TRAINING NOTICE ... ]]` (at most once a
-day) so the AI using it can tell you that a training session is due. An MCP server (`pdfstotext_mcp.py`,
-needs `pip install mcp`) exposes the same steps as tools for an AI session. Details: [DESIGN-training.md](DESIGN-training.md).
+day) so the AI using it can tell you that a training session is due. Extractions through the MCP server
+above take part in this too (custom model, notice, queued pages). A separate MCP server (`pdfstotext_mcp.py`,
+needs `pip install mcp`) exposes the training steps as tools for an AI session. Details: [DESIGN-training.md](DESIGN-training.md).
 
 ---
 
